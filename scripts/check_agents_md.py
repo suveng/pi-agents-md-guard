@@ -51,7 +51,8 @@ REGEX_RULES = [
      "疑似密钥：AGENTS.md 会注入每个会话，凭据放环境变量或 Keychain，不要写正文"),
 ]
 
-SKILL_REF = re.compile(r"\.pi/skills/([a-z0-9-]+)/")
+# 技能名字符集含大写/下划线；尾斜杠不强制（行尾引用 .pi/skills/foo 也要查）
+SKILL_REF = re.compile(r"\.pi/skills/([A-Za-z0-9_-]+)")
 OK_MARK = re.compile(r"<!--\s*agents-md-ok:\s*([A-Z0-9,\s]+?)\s*-->")
 
 # ---- R6：新目录缺 AGENTS.md（口径与 file-size 的生成物规则对齐）----
@@ -86,15 +87,22 @@ def is_user_level(path):
     return real.startswith(os.path.join(os.path.realpath(os.path.expanduser("~")), ".pi", "agent") + os.sep)
 
 
+# 目录 → 仓根缓存（None=非 git 仓）：--all 几十上百个文件时避免每文件 spawn 一次 git
+_REPO_ROOT_CACHE = {}
+
+
 def file_repo_root(path, fallback):
     """目标文件自身所在仓的根（R5 用它解析技能引用）。
 
     为什么不用 cwd 的仓根：npm 包形态下检查器可从任意 cwd 查别仓的 AGENTS.md，
     用 cwd 仓根会把目标仓真实存在的技能全判成悬空（2026-11-24 实测 6 个 R5 假警告）。
+    缓存按目录键控，不同仓互不串；fallback 不缓存，每次按传入值应用。
     """
     d = os.path.dirname(os.path.abspath(path)) or "."
-    out = subprocess.run(["git", "-C", d, "rev-parse", "--show-toplevel"], capture_output=True, text=True)
-    return out.stdout.strip() if out.returncode == 0 and out.stdout.strip() else fallback
+    if d not in _REPO_ROOT_CACHE:
+        out = subprocess.run(["git", "-C", d, "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+        _REPO_ROOT_CACHE[d] = out.stdout.strip() if out.returncode == 0 and out.stdout.strip() else None
+    return _REPO_ROOT_CACHE[d] or fallback
 
 
 def check_file(path, repo_root):
@@ -215,7 +223,8 @@ def collect_targets(opts, repo_root):
         return [os.path.join(repo_root, n) for n in names if os.path.basename(n) == "AGENTS.md"]
     if opts.all:
         names = git_files(["ls-files", "*AGENTS.md"], repo_root)
-        return [os.path.join(repo_root, n) for n in names]
+        # glob 会命中 FOOAGENTS.md 之类后缀同名文件，与 --staged 口径对齐：只认精确 basename
+        return [os.path.join(repo_root, n) for n in names if os.path.basename(n) == "AGENTS.md"]
     return opts.paths
 
 

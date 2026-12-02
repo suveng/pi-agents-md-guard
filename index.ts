@@ -44,8 +44,9 @@ function resolveChecker(cwd: string): string | null {
 }
 
 /** 跑检查器；脚本 / python 缺失时 status=skipped（守卫不能把宿主搞挂）；
- * 超时 / 非 0/1 退出码是 failed（检查未完成），不是违规，不能误报成「必须修正」 */
-function runChecker(cwd: string, targets: string[]): Promise<CheckResult> {
+ * 超时 / 非 0/1 退出码是 failed（检查未完成），不是违规，不能误报成「必须修正」；
+ * 传入 signal 时 Esc 取消会杀掉子进程（status=skipped，不报违规） */
+function runChecker(cwd: string, targets: string[], signal?: AbortSignal): Promise<CheckResult> {
   const script = resolveChecker(cwd);
   if (!script) {
     return Promise.resolve({ status: "skipped", output: "（agents-md-guard：未找到检查器脚本，跳过检查）" });
@@ -54,14 +55,27 @@ function runChecker(cwd: string, targets: string[]): Promise<CheckResult> {
     const child = spawn("python3", [script, ...targets], { cwd });
     let out = "";
     const timer = setTimeout(() => child.kill("SIGKILL"), TIMEOUT_MS);
+    const onAbort = () => child.kill("SIGKILL");
+    if (signal) {
+      if (signal.aborted) onAbort();
+      else signal.addEventListener("abort", onAbort, { once: true });
+    }
+    const cleanup = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    };
     child.stdout.on("data", (d) => (out += d));
     child.stderr.on("data", (d) => (out += d));
     child.on("error", (e) => {
-      clearTimeout(timer);
+      cleanup();
       resolve({ status: "skipped", output: `（agents-md-guard：python3 不可用，跳过检查：${e.message}）` });
     });
     child.on("close", (code) => {
-      clearTimeout(timer);
+      cleanup();
+      if (signal?.aborted) {
+        resolve({ status: "skipped", output: "（agents-md-guard：检查被取消）" });
+        return;
+      }
       const m = SUMMARY_RE.exec(out);
       const output = out.replace(SUMMARY_RE, "").trim();
       if (code === 0) {
@@ -77,6 +91,15 @@ function runChecker(cwd: string, targets: string[]): Promise<CheckResult> {
   });
 }
 
+/** 命令参数切分：支持引号包裹的带空格路径（纯 /\s+/ 切会把路径切碎） */
+function splitArgs(args: string): string[] {
+  const out: string[] = [];
+  const re = /"([^"]*)"|'([^']*)'|(\S+)/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(args))) out.push(m[1] ?? m[2] ?? m[3]);
+  return out;
+}
+
 /** 从 write / edit 的入参里取目标路径，只认 basename 为 AGENTS.md 的 */
 function agentsTarget(toolName: string, input: unknown, cwd: string): string | null {
   if (toolName !== "write" && toolName !== "edit") return null;
@@ -90,7 +113,7 @@ export default function (pi: ExtensionAPI) {
   pi.on("tool_result", async (event, ctx) => {
     const target = agentsTarget(event.toolName, event.input, ctx.cwd);
     if (!target || event.isError) return;
-    const { status, output } = await runChecker(ctx.cwd, [target]);
+    const { status, output } = await runChecker(ctx.cwd, [target], ctx.signal);
     if (status === "ok" || status === "skipped") return; // 全绿 / 环境不可用：不打扰
     const note =
       status === "warn"
@@ -110,9 +133,9 @@ export default function (pi: ExtensionAPI) {
     parameters: Type.Object({
       paths: Type.Optional(Type.Array(Type.String(), { description: "要检查的文件路径；留空查工作区根 AGENTS.md" })),
     }),
-    async execute(_id, params, _signal, _onUpdate, ctx) {
+    async execute(_id, params, signal, _onUpdate, ctx) {
       const targets = params.paths?.length ? params.paths.map((p) => path.resolve(ctx.cwd, p)) : [path.join(ctx.cwd, "AGENTS.md")];
-      const { status, output } = await runChecker(ctx.cwd, targets);
+      const { status, output } = await runChecker(ctx.cwd, targets, signal);
       const ok = status !== "violation" && status !== "failed";
       return {
         content: [{ type: "text", text: output || (ok ? "✅ 0 问题" : "检查失败") }],
@@ -125,7 +148,8 @@ export default function (pi: ExtensionAPI) {
   pi.registerCommand("agents-md", {
     description: "检查 AGENTS.md 编写规范（缺省查工作区根；可传路径）",
     handler: async (args, ctx) => {
-      const targets = args.trim() ? args.trim().split(/\s+/) : ["AGENTS.md"];
+      const parts = splitArgs(args);
+      const targets = parts.length ? parts : ["AGENTS.md"];
       const { status, output } = await runChecker(ctx.cwd, targets);
       const level = status === "violation" ? "error" : status === "warn" || status === "failed" ? "warning" : "info";
       ctx.ui.notify(output || "✅ 0 问题", level);
