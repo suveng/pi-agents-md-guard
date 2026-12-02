@@ -29,7 +29,11 @@ const BUNDLED_CHECKER = fileURLToPath(new URL("./scripts/check_agents_md.py", im
 /** 单次检查超时：检查器只读文件 + 正则，正常 <200ms */
 const TIMEOUT_MS = 10_000;
 
-type CheckResult = { ok: boolean; output: string };
+type CheckStatus = "ok" | "warn" | "violation" | "failed" | "skipped";
+type CheckResult = { status: CheckStatus; output: string };
+
+/** 检查器末行的机器可读摘要（新版脚本固定输出；旧版 SSOT 无此行时退回 emoji 判断） */
+const SUMMARY_RE = /^SUMMARY errors=(\d+) warns=(\d+)\s*$/m;
 
 /** 解析检查器：工作区 SSOT 优先，包内副本兜底；都没有返回 null */
 function resolveChecker(cwd: string): string | null {
@@ -39,11 +43,12 @@ function resolveChecker(cwd: string): string | null {
   return null;
 }
 
-/** 跑检查器；脚本 / python 缺失时返回 ok=true 并注明跳过（守卫不能把宿主搞挂） */
+/** 跑检查器；脚本 / python 缺失时 status=skipped（守卫不能把宿主搞挂）；
+ * 超时 / 非 0/1 退出码是 failed（检查未完成），不是违规，不能误报成「必须修正」 */
 function runChecker(cwd: string, targets: string[]): Promise<CheckResult> {
   const script = resolveChecker(cwd);
   if (!script) {
-    return Promise.resolve({ ok: true, output: "（agents-md-guard：未找到检查器脚本，跳过检查）" });
+    return Promise.resolve({ status: "skipped", output: "（agents-md-guard：未找到检查器脚本，跳过检查）" });
   }
   return new Promise((resolve) => {
     const child = spawn("python3", [script, ...targets], { cwd });
@@ -53,11 +58,21 @@ function runChecker(cwd: string, targets: string[]): Promise<CheckResult> {
     child.stderr.on("data", (d) => (out += d));
     child.on("error", (e) => {
       clearTimeout(timer);
-      resolve({ ok: true, output: `（agents-md-guard：python3 不可用，跳过检查：${e.message}）` });
+      resolve({ status: "skipped", output: `（agents-md-guard：python3 不可用，跳过检查：${e.message}）` });
     });
     child.on("close", (code) => {
       clearTimeout(timer);
-      resolve({ ok: code === 0, output: out.trim() });
+      const m = SUMMARY_RE.exec(out);
+      const output = out.replace(SUMMARY_RE, "").trim();
+      if (code === 0) {
+        const warns = m ? Number(m[2]) > 0 : output.includes("⚠️");
+        resolve({ status: warns ? "warn" : "ok", output });
+      } else if (code === 1) {
+        resolve({ status: "violation", output });
+      } else {
+        const why = code === null ? "超时被杀" : `退出码 ${code}`;
+        resolve({ status: "failed", output: `（检查器异常退出：${why}）\n${output}`.trim() });
+      }
     });
   });
 }
@@ -75,11 +90,14 @@ export default function (pi: ExtensionAPI) {
   pi.on("tool_result", async (event, ctx) => {
     const target = agentsTarget(event.toolName, event.input, ctx.cwd);
     if (!target || event.isError) return;
-    const { ok, output } = await runChecker(ctx.cwd, [target]);
-    if (ok && !output.includes("⚠️")) return; // 全绿不打扰
-    const note = ok
-      ? `\n\n【agents-md-guard】写入后检查有警告，请评估是否修正：\n${output}`
-      : `\n\n【agents-md-guard】❌ 违反 AGENTS.md 编写规范，必须修正后重新写入（规范见工作区 Skill agents-md，没有则见包 README）：\n${output}`;
+    const { status, output } = await runChecker(ctx.cwd, [target]);
+    if (status === "ok" || status === "skipped") return; // 全绿 / 环境不可用：不打扰
+    const note =
+      status === "warn"
+        ? `\n\n【agents-md-guard】写入后检查有警告，请评估是否修正：\n${output}`
+        : status === "violation"
+          ? `\n\n【agents-md-guard】❌ 违反 AGENTS.md 编写规范，必须修正后重新写入（规范见工作区 Skill agents-md，没有则见包 README）：\n${output}`
+          : `\n\n【agents-md-guard】⚠️ 检查器未能完成（超时/环境错误），本次写入未经校验，不代表合规：\n${output}`;
     return { content: [...event.content, { type: "text" as const, text: note }] };
   });
 
@@ -94,10 +112,11 @@ export default function (pi: ExtensionAPI) {
     }),
     async execute(_id, params, _signal, _onUpdate, ctx) {
       const targets = params.paths?.length ? params.paths.map((p) => path.resolve(ctx.cwd, p)) : [path.join(ctx.cwd, "AGENTS.md")];
-      const { ok, output } = await runChecker(ctx.cwd, targets);
+      const { status, output } = await runChecker(ctx.cwd, targets);
+      const ok = status !== "violation" && status !== "failed";
       return {
         content: [{ type: "text", text: output || (ok ? "✅ 0 问题" : "检查失败") }],
-        details: { ok },
+        details: { ok, status },
       };
     },
   });
@@ -107,8 +126,9 @@ export default function (pi: ExtensionAPI) {
     description: "检查 AGENTS.md 编写规范（缺省查工作区根；可传路径）",
     handler: async (args, ctx) => {
       const targets = args.trim() ? args.trim().split(/\s+/) : ["AGENTS.md"];
-      const { output } = await runChecker(ctx.cwd, targets);
-      ctx.ui.notify(output || "✅ 0 问题", "info");
+      const { status, output } = await runChecker(ctx.cwd, targets);
+      const level = status === "violation" ? "error" : status === "warn" || status === "failed" ? "warning" : "info";
+      ctx.ui.notify(output || "✅ 0 问题", level);
     },
   });
 }
